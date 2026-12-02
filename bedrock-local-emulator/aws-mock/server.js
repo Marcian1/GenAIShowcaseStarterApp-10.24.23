@@ -209,11 +209,52 @@ async function titan(body) {
 }
 
 // Cohere Rerank on Bedrock InvokeModel: { query, documents[], top_n, api_version } -> { results: [{ index, relevance_score }] } sorted best first.
+// Scores come from a real reranker model in Ollama (OLLAMA_RERANK_MODEL, default Qwen3-Reranker-0.6B F16: yes/no probability, so it reads query and
+// document together). Without that model, or with MOCK_RERANK=embed, it falls back to embedding similarity (the same signal as the vector search).
+const RERANK_MODEL = process.env.OLLAMA_RERANK_MODEL || 'dengcao/Qwen3-Reranker-0.6B:F16';
+let rerankModelOk = null;
+async function useRerankModel() {
+  if (process.env.MOCK_RERANK === 'embed' || !(await useOllama())) return false;
+  if (rerankModelOk === null) {
+    try { const j = await (await fetch(OLLAMA + '/api/tags', { signal: AbortSignal.timeout(8000) })).json(); rerankModelOk = (j.models || []).some((m) => m.name === RERANK_MODEL); } catch { rerankModelOk = false; }
+    if (!rerankModelOk) log('Rerank model', RERANK_MODEL, 'not in Ollama - reranking by embedding similarity');
+  }
+  return rerankModelOk;
+}
+async function modelScore(query, doc) {
+  const prompt = [
+    '<|im_start|>system',
+    'Judge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>',
+    '<|im_start|>user',
+    '<Instruct>: Given a search query, retrieve relevant passages that answer the query',
+    '<Query>: ' + query,
+    '<Document>: ' + doc.slice(0, 3000) + '<|im_end|>',
+    '<|im_start|>assistant',
+    '<think>', '', '</think>', '', ''].join('\n');
+  const r = await fetch(OLLAMA + '/api/generate', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: RERANK_MODEL, prompt, raw: true, stream: false, logprobs: true, top_logprobs: 10, options: { num_predict: 1, temperature: 0 } }) });
+  if (!r.ok) throw new Error('Ollama rerank ' + r.status + ': ' + (await r.text()));
+  const j = await r.json();
+  let yes = 0, no = 0;
+  for (const t of (j.logprobs && j.logprobs[0] && j.logprobs[0].top_logprobs) || []) {
+    const k = t.token.trim().toLowerCase();
+    if (k === 'yes') yes += Math.exp(t.logprob); else if (k === 'no') no += Math.exp(t.logprob);
+  }
+  return yes + no > 0 ? yes / (yes + no) : 0;
+}
 async function rerank(body) {
   const docs = Array.isArray(body.documents) ? body.documents.map((d) => (typeof d === 'string' ? d : (d && d.text) || '')) : [];
-  const vectors = await embedAll([String(body.query || ''), ...docs], 256);
-  const q = vectors[0];
-  const scored = docs.map((_, i) => ({ index: i, relevance_score: Number(Math.max(0, vectors[i + 1].reduce((sum, x, k) => sum + x * q[k], 0)).toFixed(6)) }));
+  const query = String(body.query || '');
+  let scores;
+  if (await useRerankModel()) {
+    scores = [];
+    for (const d of docs) scores.push(await modelScore(query, d));
+    log('  rerank model', RERANK_MODEL, 'scored', docs.length, 'documents');
+  } else {
+    const vectors = await embedAll([query, ...docs], 256);
+    scores = docs.map((_, i) => Math.max(0, vectors[i + 1].reduce((sum, x, k) => sum + x * vectors[0][k], 0)));
+  }
+  const scored = docs.map((_, i) => ({ index: i, relevance_score: Number(scores[i].toFixed(6)) }));
   scored.sort((a, b) => b.relevance_score - a.relevance_score);
   const topN = Math.min(Number(body.top_n) || scored.length, scored.length);
   return { id: crypto.randomUUID(), results: scored.slice(0, topN), meta: { api_version: { version: '2' }, billed_units: { search_units: 1 } } };
